@@ -76,7 +76,9 @@ def log(message):
 SONG_MODULES = ['yt_dlp', 'yt_dlp_ejs', 'certifi', 'numpy', 'scipy', 'librosa', 'soundfile', 'audioread', 'audio_separator',
                 'unidecode', 'pypinyin', 'ToJyutping', 'taibun', 'opencc', 'cutlet', 'unidic_lite', 'korean_romanizer',
                 'torch', 'phonemizer', 'espeakng_loader', 'transformers']
-SONG_CODE = ['prepare.py', 'singing.py', 'gemini.py']  # the server's, got for each song when they change
+# The server's code a whole song runs, got for each song when it changes: the files its job names
+# (`codeFiles`), or these, from a server too old to name them.
+SONG_CODE = ['prepare.py', 'singing.py', 'gemini.py']
 LINES_SECONDS = 0.5  # what prepare.py says is sent to the server this often, together
 
 
@@ -566,19 +568,21 @@ class Lines:
 
 
 class SongCode:
-    """The server's prepare.py, and what it loads (SONG_CODE), for each `code` it says (see
-    /workers/code there): got once, kept while the worker runs."""
+    """The server's prepare.py, and what it loads (`files`, see SONG_CODE), for each `code` it says
+    (see /workers/code there): got once, kept while the worker runs."""
 
     def __init__(self, folder):
         self.folder = folder
         self.lock = threading.Lock()
 
-    def get(self, server, code):
+    def get(self, server, code, files=None):
         target = os.path.join(self.folder, re.sub(r'[^\w-]', '', code) or 'code')
         with self.lock:
             if not os.path.exists(os.path.join(target, 'ready')):
                 os.makedirs(target, exist_ok=True)
-                for name in SONG_CODE:
+                for name in files or SONG_CODE:
+                    if not re.fullmatch(r'[\w-]+\.py', str(name)):
+                        raise RuntimeError(f"The server named code that isn't a module: {name}")
                     if server.download(f'/workers/code/{name}', os.path.join(target, name)) != 200:
                         raise RuntimeError(f"Couldn't get the server's {name}.")
                 open(os.path.join(target, 'ready'), 'w').close()
@@ -636,7 +640,7 @@ def make_song(server, separators, hearing, job, folder, say, settings):
     os.makedirs(folder, exist_ok=True)
     process, lines = None, None
     try:
-        code_dir = settings['code'].get(server, job['code'])
+        code_dir = settings['code'].get(server, job['code'], job.get('codeFiles'))
         lyrics = os.path.join(folder, 'lyrics')
         custom_lyrics(server, job, settings['lyrics'], lyrics)
         out = os.path.join(folder, 'song')
