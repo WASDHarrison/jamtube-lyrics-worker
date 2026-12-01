@@ -589,6 +589,16 @@ class SongCode:
         return target
 
 
+def forget_compiled(models, say):
+    """After prepare.py crashed (a segfault): the parts of librosa numba compiled and keeps on
+    disk (prepare.py's NUMBA_CACHE_DIR, in the models folder) thrown away, compiled again by the
+    next song. A broken one, written by two songs at once, crashes every song after it."""
+    folder = os.environ.get('NUMBA_CACHE_DIR') or os.path.join(models, 'numba')
+    if os.path.isdir(folder):
+        shutil.rmtree(folder, ignore_errors=True)
+        say("prepare.py crashed: librosa's compiled parts thrown away, compiled again by the next song.")
+
+
 def custom_lyrics(server, job, cache, folder):
     """The server's custom lyrics files (the job's `lyrics`), in `folder`, as they are there (with
     when they were changed, which the server compares). Each is downloaded once, into `cache`."""
@@ -718,6 +728,8 @@ def make_song(server, separators, hearing, job, folder, say, settings):
                     lines.send(tries=10)
         code = process.wait()
         ended.set()
+        if code == -signal.SIGSEGV:
+            forget_compiled(settings['models'], say)
         log_thread.join(timeout=10)
         if failed:
             raise failed[0]
