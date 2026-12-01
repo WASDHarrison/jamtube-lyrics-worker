@@ -783,7 +783,9 @@ def answer_heavy(offer, separators, hearing, folder, tell, name):
     except Exception as error:  # prepare.py hears it itself
         tell(f"Couldn't hear the singing ({str(error)[:300]}): it's heard on the CPU.")
         heard = None
-    whisper = os.path.join(folder, 'whisper.json') if hearing.wants_whisper(offer) else None
+    # (Named for this song alone: the slot's folder is the next song's, and a read of this one still
+    # going then must never be taken for that one's, a carol read as 新鴛鴦蝴蝶夢.)
+    whisper = os.path.join(folder, f'whisper-{uuid.uuid4().hex}.json') if hearing.wants_whisper(offer) else None
     answer = {'file': result, 'heard': heard, 'whisper': whisper, 'worker': name, 'seconds': time.time() - started}
     return json.dumps(answer), (offer, result, whisper)
 
@@ -814,6 +816,9 @@ def read_for_song(hearing, offer, instrumental, target, tell, wanted, ended):
                 return  # (made meanwhile, its files gone: nothing to say)
             news(f"Couldn't read it with Whisper: {why}")
             hearing.loaded[1].save_whisper(part, {'error': why})
+        if ended.is_set():  # (made meanwhile: its folder may be another song's by now)
+            os.remove(part)
+            return
         os.replace(part, target)
     except OSError:
         pass  # the song's made, and its folder gone
