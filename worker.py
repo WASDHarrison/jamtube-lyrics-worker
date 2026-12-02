@@ -307,12 +307,17 @@ class Hearing:
         threading.Thread(target=load, daemon=True).start()
 
     def hear(self, job, source, instrumental, target):
-        """What's sung in the song (`source` less `instrumental`), if the job says to hear it,
-        saved to `target` (see save_heard in singing.py). False if it doesn't, or can't."""
+        """What's sung in the song (`source` less `instrumental`, or `source` itself, its vocals,
+        without one), if the job says to hear it, saved to `target` (see save_heard in singing.py).
+        False if it doesn't, or can't."""
         if not job.get('hear') or not self.loaded:
             return False
         _, singing, ears = self.loaded
-        vocals, rate = singing.vocals_to_hear(source, instrumental)
+        if instrumental is None:  # (the vocals themselves: see work's "Only hearing")
+            sound, rate = singing.read_sound(source)
+            vocals = sound.mean(axis=1)
+        else:
+            vocals, rate = singing.vocals_to_hear(source, instrumental)
         with self.lock:
             heard = ears.hear(vocals, rate)
         singing.save_heard(target, heard)
@@ -413,6 +418,19 @@ def work(server, separators, hearing, job, folder, say):
         source = os.path.join(folder, 'song-parts.flac')
         if server.download(f"/workers/jobs/{job['id']}/audio", source) != 200:
             say('The song was taken back before it was downloaded.')
+            return
+        if job['separator'] == 'none':
+            # Only hearing what's sung in a song's vocals, sent as they are (its lyrics done again,
+            # see lyrics_again in prepare.py): what's heard is sent back, and ends it.
+            heard = os.path.join(folder, 'heard.npy')
+            hearing_started = time.time()
+            if not hearing.hear(job, source, None, heard):
+                raise RuntimeError("The singing model isn't loaded here")
+            tell(f'Heard the singing in {time.time() - hearing_started:.0f}s')
+            if not dropped.is_set():
+                server.upload(f"/workers/jobs/{job['id']}/heard", heard)
+                status = server.upload(f"/workers/jobs/{job['id']}/result", heard)
+                say(f'Sent back, {time.time() - started:.0f}s in all.' if status == 204 else f"Done, but it's not wanted anymore ({status}).")
             return
         separator = separators.get()
         if dropped.is_set():  # taken back while it waited (for a room's song, say): not started
