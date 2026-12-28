@@ -842,6 +842,79 @@ def read_for_song(hearing, offer, instrumental, target, tell, wanted, ended):
         pass  # the song's made, and its folder gone
 
 
+def check_songs(server, job, folder, say, settings):
+    """Checks a batch of songs for the server's lyrics check (a job of kind 'check', see
+    sendCheck in the server's workers.js): their kept files got into `folder`, checked on all
+    this computer's cores by the server's prepare.py (--check-batch), and their rows sent back.
+    If anything goes wrong, the server checks them itself."""
+    started = time.time()
+    stop, dropped = threading.Event(), threading.Event()
+    threading.Thread(target=keep_saying, args=(server, job, stop, dropped), daemon=True).start()
+    process = None
+    try:
+        code_dir = settings['code'].get(server, job['code'], job.get('codeFiles'))
+        media = os.path.join(folder, 'media')
+        for song in job['songs']:
+            video_id = str(song['videoId'])
+            if not re.fullmatch(r'[\w-]{11}', video_id):
+                raise RuntimeError(f"The server named a song that isn't one: {video_id}")
+            os.makedirs(os.path.join(media, video_id), exist_ok=True)
+            for name in song['files']:
+                if not re.fullmatch(r'[\w.-]+', str(name)) or name.startswith('.'):
+                    raise RuntimeError(f"The server named a file that isn't one: {name}")
+                if server.download(f"/workers/jobs/{job['id']}/songs/{video_id}/{name}", os.path.join(media, video_id, name)) != 200:
+                    raise RuntimeError(f"Couldn't get {video_id}'s {name}.")
+        batch = os.path.join(folder, 'batch.json')
+        with open(batch, 'w', encoding='utf-8') as file:
+            json.dump({'settings': job.get('settings') or {}, 'songs': [{'videoId': song['videoId'], 'others': song.get('others') or []} for song in job['songs']]},
+                      file, ensure_ascii=False)
+        got = time.time() - started
+        cores = os.cpu_count() or 2
+        command = [sys.executable, os.path.join(code_dir, 'prepare.py'), f'--check-lyrics={media}', f'--check-batch={batch}',
+                   f'--check-processes={cores}', f"--models-dir={settings['models']}"]
+        env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PATH': tools_path(), 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
+               'OPENBLAS_NUM_THREADS': '1', 'CUDA_VISIBLE_DEVICES': ''}
+        say(f"Checking {len(job['songs'])} songs' lyrics on {cores} cores (their files got in {got:.0f}s)")
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=folder,
+                                   text=True, encoding='utf-8', errors='replace', bufsize=1)
+        settings['making'].add(process)
+        errors = []
+        threading.Thread(target=lambda: errors.extend(process.stderr), daemon=True).start()
+
+        def end_when_dropped():
+            while process.poll() is None:
+                if dropped.wait(1):
+                    process.kill()
+                    return
+        threading.Thread(target=end_when_dropped, daemon=True).start()
+        rows = []
+        for line in process.stdout:
+            try:
+                said = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(said, dict) and isinstance(said.get('row'), dict):
+                rows.append(said['row'])
+        code = process.wait()
+        if dropped.is_set():
+            say("Stopped: it's not wanted anymore.")
+            return
+        if code != 0:
+            raise RuntimeError(f"prepare.py ended with {code}: {''.join(errors[-5:]).strip()[-300:]}")
+        server.request('POST', f"/workers/jobs/{job['id']}/checked", body={'rows': rows}, timeout=120)
+        say(f"Checked {len(rows)} songs in {time.time() - started:.0f}s.")
+    except Exception as error:  # anything at all: the server checks them itself
+        if process and process.poll() is None:
+            process.kill()
+        say(f"Couldn't check them: {str(error)[:300]}")
+        give_back(server, job, str(error)[:300])
+    finally:
+        stop.set()
+        if process:
+            settings['making'].discard(process)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def take_songs(server, separators, hearing, folder, me, doing, say, quit, outdated, settings):
     """One slot: asks for a song, does it (see work), and asks for the next, again and again.
     `doing` is the jobs the slots are doing (so they can be given back if the worker's stopped),
@@ -873,6 +946,8 @@ def take_songs(server, separators, hearing, folder, me, doing, say, quit, outdat
             try:
                 if job.get('kind') == 'song':
                     make_song(server, separators, hearing, job, folder, say, settings)
+                elif job.get('kind') == 'check':
+                    check_songs(server, job, folder, say, settings)
                 else:
                     work(server, separators, hearing, job, folder, say)
             finally:
