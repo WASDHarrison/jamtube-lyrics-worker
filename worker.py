@@ -853,10 +853,16 @@ def check_songs(server, job, folder, say, settings):
     this computer's cores by the server's prepare.py (--check-batch), and their rows sent back.
     If anything goes wrong, the server checks them itself."""
     started = time.time()
+    tell = news_for(server, job, say)
     stop, dropped = threading.Event(), threading.Event()
     threading.Thread(target=keep_saying, args=(server, job, stop, dropped), daemon=True).start()
     process = None
     try:
+        tell(f"Got {job.get('songs')} songs to check: getting their files")
+        status, body = server.request('GET', f"/workers/jobs/{job['id']}/batch", timeout=120)
+        if status != 200:
+            raise RuntimeError(f"Couldn't get the batch ({status}).")
+        job = {**job, **json.loads(body)}
         code_dir = settings['code'].get(server, job['code'], job.get('codeFiles'))
         media = os.path.join(folder, 'media')
         wanted = []
@@ -894,7 +900,7 @@ def check_songs(server, job, folder, say, settings):
                    f'--check-processes={cores}', f"--models-dir={settings['models']}"]
         env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PATH': tools_path(), 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
                'OPENBLAS_NUM_THREADS': '1', 'CUDA_VISIBLE_DEVICES': ''}
-        say(f"Checking {len(job['songs'])} songs' lyrics on {cores} cores (their files got in {got:.0f}s)")
+        tell(f"Checking {len(job['songs'])} songs' lyrics on {cores} cores (their files got in {got:.0f}s)")
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=folder,
                                    text=True, encoding='utf-8', errors='replace', bufsize=1)
         settings['making'].add(process)
@@ -926,7 +932,7 @@ def check_songs(server, job, folder, say, settings):
     except Exception as error:  # anything at all: the server checks them itself
         if process and process.poll() is None:
             process.kill()
-        say(f"Couldn't check them: {str(error)[:300]}")
+        tell(f"Couldn't check them: {str(error)[:300]}")
         give_back(server, job, str(error)[:300])
     finally:
         stop.set()
