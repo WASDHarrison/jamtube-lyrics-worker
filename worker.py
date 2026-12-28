@@ -23,6 +23,7 @@ once, from the server.
 
 import argparse
 import importlib.util
+import concurrent.futures
 import json
 import os
 import platform
@@ -842,6 +843,10 @@ def read_for_song(hearing, offer, instrumental, target, tell, wanted, ended):
         pass  # the song's made, and its folder gone
 
 
+CHECK_FILE_TRIES = 4  # a check's song file is asked for this many times before the check's given back
+CHECK_FILE_DOWNLOADS = 8  # a check's song files downloaded at once
+
+
 def check_songs(server, job, folder, say, settings):
     """Checks a batch of songs for the server's lyrics check (a job of kind 'check', see
     sendCheck in the server's workers.js): their kept files got into `folder`, checked on all
@@ -854,6 +859,7 @@ def check_songs(server, job, folder, say, settings):
     try:
         code_dir = settings['code'].get(server, job['code'], job.get('codeFiles'))
         media = os.path.join(folder, 'media')
+        wanted = []
         for song in job['songs']:
             video_id = str(song['videoId'])
             if not re.fullmatch(r'[\w-]{11}', video_id):
@@ -862,14 +868,28 @@ def check_songs(server, job, folder, say, settings):
             for name in song['files']:
                 if not re.fullmatch(r'[\w.-]+', str(name)) or name.startswith('.'):
                     raise RuntimeError(f"The server named a file that isn't one: {name}")
-                if server.download(f"/workers/jobs/{job['id']}/songs/{video_id}/{name}", os.path.join(media, video_id, name)) != 200:
-                    raise RuntimeError(f"Couldn't get {video_id}'s {name}.")
+                wanted.append((video_id, name))
+
+        def get(video_id, name):
+            for attempt in range(CHECK_FILE_TRIES):  # (one of hundreds of quick downloads may be cut off)
+                try:
+                    status = server.download(f"/workers/jobs/{job['id']}/songs/{video_id}/{name}", os.path.join(media, video_id, name))
+                    break
+                except OSError:
+                    if attempt == CHECK_FILE_TRIES - 1:
+                        raise
+                    time.sleep(RETRY_SECONDS[min(attempt, len(RETRY_SECONDS) - 1)])
+            if status != 200:
+                raise RuntimeError(f"Couldn't get {video_id}'s {name} ({status}).")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=CHECK_FILE_DOWNLOADS) as pool:
+            for got_one in [pool.submit(get, *file) for file in wanted]:
+                got_one.result()
         batch = os.path.join(folder, 'batch.json')
         with open(batch, 'w', encoding='utf-8') as file:
             json.dump({'settings': job.get('settings') or {}, 'songs': [{'videoId': song['videoId'], 'others': song.get('others') or []} for song in job['songs']]},
                       file, ensure_ascii=False)
         got = time.time() - started
-        cores = os.cpu_count() or 2
+        cores = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 2  # (a container's own)
         command = [sys.executable, os.path.join(code_dir, 'prepare.py'), f'--check-lyrics={media}', f'--check-batch={batch}',
                    f'--check-processes={cores}', f"--models-dir={settings['models']}"]
         env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PATH': tools_path(), 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
