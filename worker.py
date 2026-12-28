@@ -843,8 +843,26 @@ def read_for_song(hearing, offer, instrumental, target, tell, wanted, ended):
         pass  # the song's made, and its folder gone
 
 
+def download_gzipped(server, path, target):
+    """Server.download, gzipped on the way (the server does it for check files: see
+    /jobs/:id/songs there), unzipped into `target`."""
+    import zlib
+    request = urllib.request.Request(server.url + path, headers={'Authorization': f'Bearer {server.key}', 'User-Agent': 'jamtube-lyrics-worker',
+                                                                'Accept-Encoding': 'gzip'})
+    try:
+        with urllib.request.urlopen(request, timeout=TRANSFER_TIMEOUT_SECONDS) as response, open(target, 'wb') as file:
+            unzip = zlib.decompressobj(31) if response.headers.get('Content-Encoding') == 'gzip' else None
+            while chunk := response.read(CHUNK_BYTES):
+                file.write(unzip.decompress(chunk) if unzip else chunk)
+            if unzip:
+                file.write(unzip.flush())
+        return 200
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
 CHECK_FILE_TRIES = 4  # a check's song file is asked for this many times before the check's given back
-CHECK_FILE_DOWNLOADS = 8  # a check's song files downloaded at once
+CHECK_FILE_DOWNLOADS = 16  # a check's song files downloaded at once
 
 
 def check_songs(server, job, folder, say, settings):
@@ -871,22 +889,33 @@ def check_songs(server, job, folder, say, settings):
             if not re.fullmatch(r'[\w-]{11}', video_id):
                 raise RuntimeError(f"The server named a song that isn't one: {video_id}")
             os.makedirs(os.path.join(media, video_id), exist_ok=True)
-            for name in song['files']:
-                if not re.fullmatch(r'[\w.-]+', str(name)) or name.startswith('.'):
+            for file in song['files']:
+                name = str(file.get('name', ''))
+                if not re.fullmatch(r'[\w.-]+', name) or name.startswith('.'):
                     raise RuntimeError(f"The server named a file that isn't one: {name}")
-                wanted.append((video_id, name))
+                wanted.append((video_id, name, f"{video_id}-{name}-{int(file.get('size') or 0)}-{int(file.get('modified') or 0)}"))
+        kept = settings['checked']
+        os.makedirs(kept, exist_ok=True)
 
-        def get(video_id, name):
-            for attempt in range(CHECK_FILE_TRIES):  # (one of hundreds of quick downloads may be cut off)
-                try:
-                    status = server.download(f"/workers/jobs/{job['id']}/songs/{video_id}/{name}", os.path.join(media, video_id, name))
-                    break
-                except OSError:
-                    if attempt == CHECK_FILE_TRIES - 1:
-                        raise
-                    time.sleep(RETRY_SECONDS[min(attempt, len(RETRY_SECONDS) - 1)])
-            if status != 200:
-                raise RuntimeError(f"Couldn't get {video_id}'s {name} ({status}).")
+        def get(video_id, name, stamp):
+            """A song's file, from those kept (the same size and time there), or the server."""
+            target, cached = os.path.join(media, video_id, name), os.path.join(kept, stamp)
+            if not os.path.exists(cached):
+                for attempt in range(CHECK_FILE_TRIES):  # (one of hundreds of quick downloads may be cut off)
+                    try:
+                        status = download_gzipped(server, f"/workers/jobs/{job['id']}/songs/{video_id}/{name}", f'{cached}.download')
+                        break
+                    except OSError:
+                        if attempt == CHECK_FILE_TRIES - 1:
+                            raise
+                        time.sleep(RETRY_SECONDS[min(attempt, len(RETRY_SECONDS) - 1)])
+                if status != 200:
+                    raise RuntimeError(f"Couldn't get {video_id}'s {name} ({status}).")
+                os.replace(f'{cached}.download', cached)
+            try:
+                os.link(cached, target)
+            except OSError:
+                shutil.copyfile(cached, target)
         with concurrent.futures.ThreadPoolExecutor(max_workers=CHECK_FILE_DOWNLOADS) as pool:
             for got_one in [pool.submit(get, *file) for file in wanted]:
                 got_one.result()
@@ -1272,6 +1301,7 @@ def main():
             + (f' (about {args.gpu_memory_per_song} MB of GPU memory each, {args.gpu_memory_whisper} MB kept for Whisper)' if gpu_memory_mb() is not None and whisper
                else f' (about {args.gpu_memory_per_song} MB of GPU memory each)' if gpu_memory_mb() is not None else ' (no NVIDIA GPU: one at a time)'))
         settings = {'code': SongCode(os.path.join(scratch, 'code')), 'lyrics': os.path.join(scratch, 'lyrics'), 'models': args.models_dir,
+                    'checked': os.path.join(scratch, 'checked'),  # songs' files for checks, kept while it runs (see check_songs)
                     'name': args.name, 'threads': max(1, (os.cpu_count() or 2) // slots),
                     'making': making}
         separators = queue.Queue()
